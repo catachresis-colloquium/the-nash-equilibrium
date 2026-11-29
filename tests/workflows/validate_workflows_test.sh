@@ -4,6 +4,8 @@
 #
 # Test: GitHub Workflows Validation
 # Verifies that all workflows follow the standards
+# Run without arguments from the repo root to also check the standards callers
+# and their lockfile. An explicit directory runs the generic template checks.
 
 set -euo pipefail
 
@@ -120,6 +122,78 @@ done
 echo ""
 echo "Found $FOUND_COUNT/${#REQUIRED_WORKFLOWS[@]} required workflows"
 echo ""
+
+# The repository uses Bun for CI workflow checks. Parse the YAML so comments,
+# quoting, and step-level uses cannot be mistaken for a reusable workflow call.
+if [ "$#" -eq 0 ]; then
+    log_info "Checking reusable workflow pins and lockfile"
+    if ! bun run - "$WORKFLOWS_DIR" <<'JS'
+const dir = process.argv[2];
+const readYaml = async (name) => Bun.YAML.parse(await Bun.file(`${dir}/${name}`).text());
+const lock = await readYaml("actions.lock");
+const callers = [
+    ["governance", "governance", "hyperpolymath"],
+    ["hypatia-scan", "hypatia", "hyperpolymath"],
+    ["mirror", "mirror", "hyperpolymath"],
+    ["rust-ci", "rust-ci", "hyperpolymath"],
+    ["scorecard", "scorecard", "hyperpolymath"],
+    ["secret-scanner", "scan", "metadatastician"],
+];
+let sharedPin;
+function fail(workflow, message) {
+    console.error(`${workflow}: ${message}`);
+    process.exitCode = 1;
+}
+
+function checkNestedDependencies(file, key, visited) {
+    if (visited.has(key)) return;
+    visited.add(key);
+    for (const child of lock.dependencies?.[key]?.uses ?? []) {
+        if (!Object.hasOwn(lock.dependencies, child)) {
+            fail(file, `actions.lock dependency ${key} references missing dependency ${child}`);
+        } else {
+            checkNestedDependencies(file, child, visited);
+        }
+    }
+}
+
+for (const [name, job, owner] of callers) {
+    const file = `${name}.yml`;
+    const workflow = await readYaml(file);
+    const repo = `${owner}/standards`;
+    const target = `${repo}/.github/workflows/${name}-reusable.yml`;
+    const ref = workflow.jobs?.[job]?.uses;
+    const [path, pin, extra] = typeof ref === "string" ? ref.split("@") : [];
+    if (path !== target || !/^[a-f0-9]{40}$/.test(pin ?? "") || extra !== undefined) {
+        fail(file, `expected jobs.${job}.uses to call ${target} at a full commit SHA; got ${ref}`);
+        continue;
+    }
+
+    // The five hyperpolymath callers advance together. The scanner uses a
+    // different upstream, so its lock entry is checked against its own pin.
+    if (owner === "hyperpolymath") {
+        sharedPin ??= pin;
+        if (pin !== sharedPin) fail(file, `expected shared standards revision ${sharedPin}; got ${pin}`);
+    }
+
+    const key = `${repo}@${pin}`;
+    const refs = lock.workflows?.[`.github/workflows/${file}`];
+    if (!Array.isArray(refs) || refs.length !== 1 || refs[0] !== key) {
+        fail(file, `expected actions.lock to list only ${key}; got ${JSON.stringify(refs)}`);
+    }
+    const commit = lock.dependencies?.[key]?.commit;
+    if (commit !== `sha1-${pin}`) {
+        fail(file, `expected actions.lock dependency ${key} to resolve to sha1-${pin}; got ${commit}`);
+    }
+    checkNestedDependencies(file, key, new Set());
+}
+JS
+    then
+        log_error "Reusable workflow pin or lockfile validation failed"
+    else
+        log_pass "Reusable workflow pins and lockfile entries agree"
+    fi
+fi
 
 #==============================================================================
 # SUMMARY
